@@ -1,0 +1,21 @@
+# 依赖
+node_modules/
+venv/
+.venv/
+__pycache__/
+*.pyc
+
+# 运行时数据（含 SMTP 明文密码 / 用户上传附件，绝不入库）
+backend/meetmail.db
+backend/meetmail.db-shm
+backend/meetmail.db-wal
+backend/data/
+
+# 日志 / 临时
+*.log
+tmp/
+.DS_Store
+Thumbs.db
+
+# 前端构建产物（后端 webdist 由 frontend build 生成，需要时再提交）
+backend/webdist/
