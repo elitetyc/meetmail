@@ -18,9 +18,10 @@
         </template>
       </el-table-column>
       <el-table-column prop="sender_name" label="发件人显示名" width="140" />
-      <el-table-column label="发送间隔" width="110">
+      <el-table-column label="发送策略" width="200">
         <template #default="{ row }">
           <el-tag size="small" type="warning">{{ row.send_interval ?? 20 }} 秒/封</el-tag>
+          <el-tag v-if="row.hourly_limit" size="small" type="danger" style="margin-left:4px">{{ row.hourly_limit }} 封/小时</el-tag>
         </template>
       </el-table-column>
       <el-table-column label="操作" width="230" fixed="right">
@@ -54,6 +55,11 @@
           <span class="interval-unit">秒/封</span>
           <div class="interval-tip">两封邮件之间的等待时间。建议 20 秒以上，间隔太短容易被邮箱服务商判为群发而封禁。批量发送时生效，测试邮件不受影响。</div>
         </el-form-item>
+        <el-form-item label="每小时上限">
+          <el-input-number v-model="form.hourly_limit" :min="0" :max="3600" :step="5" />
+          <span class="interval-unit">封/小时</span>
+          <div class="interval-tip">任意 60 分钟内最多发几封（滚动计算，不是按整点）。填 0 = 不限。例：5 封/小时 + 5 分钟/封 → 前 25 分钟发完 5 封，第 6 封要等第 1 封满 60 分钟。上限按邮箱计算，跨批次累计。</div>
+        </el-form-item>
         <el-form-item label="免登录"><el-switch v-model="form.no_auth" active-text="本地调试SMTP不登录" /></el-form-item>
       </el-form>
       <template #footer>
@@ -85,11 +91,11 @@ const testDlg = ref(false)
 const testing = ref(false)
 const testTo = ref('')
 const testId = ref(null)
-const empty = () => ({ id: null, name: '', host: '', port: 465, username: '', password: '', sender_name: '', mode: 'ssl', no_auth: false, send_interval: 20 })
+const empty = () => ({ id: null, name: '', host: '', port: 465, username: '', password: '', sender_name: '', mode: 'ssl', no_auth: false, send_interval: 20, hourly_limit: 0 })
 const form = ref(empty())
 
 async function load() { list.value = await http.get('/smtp') }
-function openDialog(row) { form.value = row ? { ...row } : empty(); if (form.value.send_interval == null) form.value.send_interval = 20; dlg.value = true }
+function openDialog(row) { form.value = row ? { ...row } : empty(); if (form.value.send_interval == null) form.value.send_interval = 20; if (form.value.hourly_limit == null) form.value.hourly_limit = 0; dlg.value = true }
 
 async function save() {
   if (form.value.id) await http.put(`/smtp/${form.value.id}`, form.value)

@@ -38,6 +38,7 @@ CREATE TABLE IF NOT EXISTS smtp_configs (
     mode TEXT DEFAULT 'ssl',                -- ssl / starttls / plain
     no_auth INTEGER DEFAULT 0,              -- 1=不登录（本地调试SMTP）
     send_interval INTEGER DEFAULT 20,       -- 每封邮件发送间隔（秒），防邮箱被封禁
+    hourly_limit INTEGER DEFAULT 0,          -- 滚动 60 分钟内最多发几封；0=不限
     created_at TEXT DEFAULT (datetime('now','localtime')),
     updated_at TEXT DEFAULT (datetime('now','localtime'))
 );
@@ -95,6 +96,7 @@ CREATE TABLE IF NOT EXISTS send_logs (
     rendered_subject TEXT DEFAULT '',
     rendered_body TEXT DEFAULT '',
     attachments TEXT DEFAULT '[]',          -- json: [{name,path,size}]
+    smtp_config_id INTEGER,                 -- 快照：该封用的邮箱（用于滚动窗口限速）
     status TEXT DEFAULT 'pending',          -- pending/sending/success/fail/skipped
     error TEXT DEFAULT '',
     sent_at TEXT
@@ -120,5 +122,19 @@ def init_db():
         scols = {r['name'] for r in conn.execute("PRAGMA table_info(smtp_configs)")}
         if 'send_interval' not in scols:
             conn.execute('ALTER TABLE smtp_configs ADD COLUMN send_interval INTEGER DEFAULT 20')
+        if 'hourly_limit' not in scols:
+            conn.execute('ALTER TABLE smtp_configs ADD COLUMN hourly_limit INTEGER DEFAULT 0')
+        # 滚动窗口查询要按 smtp_config_id + sent_at 扫 send_logs，加列 + 索引
+        lcols = {r['name'] for r in conn.execute("PRAGMA table_info(send_logs)")}
+        if 'smtp_config_id' not in lcols:
+            conn.execute('ALTER TABLE send_logs ADD COLUMN smtp_config_id INTEGER')
+            conn.execute('''UPDATE send_logs SET smtp_config_id =
+                            (SELECT smtp_config_id FROM batches WHERE batches.id = send_logs.batch_id)
+                            WHERE smtp_config_id IS NULL''')
+        conn.execute('CREATE INDEX IF NOT EXISTS idx_logs_smtp_sent ON send_logs(smtp_config_id, sent_at)')
+        # 批次限速提示（等滚动窗口释放时给前端看的「下一封 xx:xx:xx」）
+        bcols = {r['name'] for r in conn.execute("PRAGMA table_info(batches)")}
+        if 'throttle_note' not in bcols:
+            conn.execute("ALTER TABLE batches ADD COLUMN throttle_note TEXT DEFAULT ''")
 
 init_db()

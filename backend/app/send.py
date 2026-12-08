@@ -192,8 +192,12 @@ async def send_preview(meeting_id: int, stage_id: int, excel: UploadFile = File(
         if not meet:
             raise HTTPException(404, '会议不存在')
         meet = dict(meet)
-        si = conn.execute('SELECT send_interval FROM smtp_configs WHERE id=?', (meet['smtp_config_id'],)).fetchone()
+        si = conn.execute('SELECT send_interval, hourly_limit FROM smtp_configs WHERE id=?', (meet['smtp_config_id'],)).fetchone()
         si_interval = (si['send_interval'] if si and si['send_interval'] else None) or int(SEND_INTERVAL_DEFAULT)
+        si_hourly = (si['hourly_limit'] if si else 0) or 0
+        since = time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(time.time() - 3600))
+        sent_last_hour = conn.execute("SELECT COUNT(*) c FROM send_logs WHERE smtp_config_id=? AND status='success' AND sent_at>=?",
+                                      (meet['smtp_config_id'], since)).fetchone()['c']
 
     # 基础字段：会议号/会议名称 始终可用
     base_fields = {'会议号': meet['meeting_no'], '会议名称': meet['name']}
@@ -289,7 +293,7 @@ async def send_preview(meeting_id: int, stage_id: int, excel: UploadFile = File(
     return {'token': token, 'total': len(rows), 'errors': errors,
             'error_count': len(errors), 'has_attachments': bool(attach_files),
             'article_dirs': sorted(article_dirs.keys()),
-            'send_interval': si_interval,
+            'send_interval': si_interval, 'hourly_limit': si_hourly, 'sent_last_hour': sent_last_hour,
             'previews': previews}
 
 @app.post('/api/send/{token}')
@@ -302,6 +306,7 @@ def send_start(token: str):
 
     # 已发送过的行跳过（同批次重发保护在 send 引擎内）
     with db() as conn:
+        smtp_id = conn.execute('SELECT smtp_config_id FROM meetings WHERE id=?', (p['meeting_id'],)).fetchone()['smtp_config_id']
         cur = conn.execute('''INSERT INTO batches(meeting_id,stage_id,template_id,smtp_config_id,total,workdir)
                               SELECT ?,?,?,m.smtp_config_id,?,? FROM meetings m WHERE m.id=?''',
                            (p['meeting_id'], p['stage_id'], p['template_id'], p['total'],
@@ -309,13 +314,28 @@ def send_start(token: str):
         batch_id = cur.lastrowid
         for i, pv in enumerate(p['previews']):
             conn.execute('''INSERT INTO send_logs(batch_id,meeting_id,stage_id,seq,recipient,subject,
-                          rendered_subject,rendered_body,attachments,status)
-                          VALUES(?,?,?,?,?,?,?,?,?,'pending')''',
+                          rendered_subject,rendered_body,attachments,smtp_config_id,status)
+                          VALUES(?,?,?,?,?,?,?,?,?,?,'pending')''',
                          (batch_id, p['meeting_id'], p['stage_id'], i,
                           ','.join(pv['to']), p.get('subject', ''), pv['subject'], pv['body_html'],
-                          json.dumps(pv['attachments'], ensure_ascii=False)))
+                          json.dumps(pv['attachments'], ensure_ascii=False), smtp_id))
     start_sender(batch_id)
     return {'batch_id': batch_id}
+
+def _hourly_release_ts(conn, smtp_id: int, limit: int, now: float) -> float:
+    """滚动 60 分钟窗口：返回「可以发下一封」的时间戳；不受限时返回 now。
+    窗口内已发 limit 封 → 要等窗口内最早那封满 60 分钟。"""
+    if not limit or limit <= 0:
+        return now
+    since = time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(now - 3600))
+    rows = conn.execute("""SELECT sent_at FROM send_logs
+                           WHERE smtp_config_id=? AND status='success' AND sent_at>=?
+                           ORDER BY sent_at ASC LIMIT ?""", (smtp_id, since, limit)).fetchall()
+    if len(rows) < limit:
+        return now
+    # rows[0] 是窗口内最早的一封；它满 60 分钟后窗口腾出 1 个名额
+    earliest = time.mktime(time.strptime(rows[0]['sent_at'][:19], '%Y-%m-%d %H:%M:%S'))
+    return max(now, earliest + 3600)
 
 def start_sender(batch_id: int):
     t = threading.Thread(target=_sender_worker, args=(batch_id,), daemon=True)
@@ -344,7 +364,8 @@ def _sender_worker(batch_id: int):
     except (TypeError, ValueError):
         send_interval = SEND_INTERVAL_DEFAULT
     send_interval = max(1.0, min(3600.0, send_interval))
-    next_send_at = 0.0   # 首封立即发；之后按间隔
+    hourly_limit = int(cfg.get('hourly_limit') or 0)
+    next_send_at = 0.0   # 首封立即；之后按间隔 / 滚动窗口
     server = None
     try:
         server = _smtp_connect_imported(cfg)
@@ -362,6 +383,18 @@ def _sender_worker(batch_id: int):
                 st = conn.execute('SELECT status FROM batches WHERE id=?', (batch_id,)).fetchone()
                 if not st or st['status'] == 'cancelled':
                     return
+            # 滚动 60 分钟窗口：名额满了要等最早那封满 60 分钟（跨批次累计，按邮箱算）
+            if hourly_limit > 0:
+                with db() as conn:
+                    release = _hourly_release_ts(conn, b['smtp_config_id'], hourly_limit, time.time())
+                if release > time.time():
+                    note = f'每小时限 {hourly_limit} 封，下一封 {time.strftime("%H:%M:%S", time.localtime(release))}'
+                    with db() as conn:
+                        conn.execute("UPDATE batches SET throttle_note=? WHERE id=?", (note, batch_id))
+                    if not _wait_until(release, batch_id):
+                        return
+                    with db() as conn:
+                        conn.execute("UPDATE batches SET throttle_note='' WHERE id=?", (batch_id,))
             atts = json.loads(log['attachments'] or '[]')
             # 复用连接；连接断开则重连一次
             if server is not None:
@@ -381,7 +414,7 @@ def _sender_worker(batch_id: int):
                                      (f'SMTP连接失败: {e}', now_str(), log['id']))
                         conn.execute("UPDATE batches SET sent_fail=sent_fail+1 WHERE id=?", (batch_id,))
                     next_send_at = time.time() + send_interval
-                    if not _wait_interval(next_send_at, batch_id):
+                    if not _wait_until(next_send_at, batch_id):
                         return
                     continue
             ok, err = _send_one(cfg, server, log['recipient'], log['rendered_subject'],
@@ -394,7 +427,7 @@ def _sender_worker(batch_id: int):
                 else:
                     conn.execute("UPDATE batches SET sent_fail=sent_fail+1 WHERE id=?", (batch_id,))
             next_send_at = time.time() + send_interval
-            if not _wait_interval(next_send_at, batch_id):
+            if not _wait_until(next_send_at, batch_id):
                 return
     finally:
         try:
@@ -405,7 +438,7 @@ def _sender_worker(batch_id: int):
         with db() as conn:
             conn.execute("UPDATE batches SET status='finished', finished_at=? WHERE id=?", (now_str(), batch_id))
 
-def _wait_interval(next_ts: float, batch_id: int) -> bool:
+def _wait_until(next_ts: float, batch_id: int) -> bool:
     # 等到 next_ts 再发下一封；每秒醒一次查批次是否被取消（取消立即返回 False）
     while True:
         with db() as conn:
@@ -467,8 +500,12 @@ def batch_progress(batch_id: int):
         if r and r['error']:
             b['latest_error'] = r['error']
         # 前端据此估算剩余时长（每封间隔 × 剩余封数）
-        si = conn.execute('SELECT send_interval FROM smtp_configs WHERE id=?', (b.get('smtp_config_id'),)).fetchone()
+        si = conn.execute('SELECT send_interval, hourly_limit FROM smtp_configs WHERE id=?', (b.get('smtp_config_id'),)).fetchone()
         b['send_interval'] = (si['send_interval'] if si and si['send_interval'] else None) or int(SEND_INTERVAL_DEFAULT)
+        b['hourly_limit'] = (si['hourly_limit'] if si else 0) or 0
+        since = time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(time.time() - 3600))
+        b['sent_last_hour'] = conn.execute("SELECT COUNT(*) c FROM send_logs WHERE smtp_config_id=? AND status='success' AND sent_at>=?",
+                                           (b.get('smtp_config_id'), since)).fetchone()['c']
         b['remaining'] = max(0, (b.get('total') or 0) - (b.get('sent_ok') or 0) - (b.get('sent_fail') or 0))
         return b
 

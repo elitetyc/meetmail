@@ -142,7 +142,8 @@
           <el-button size="small" :disabled="pvIdx >= (previewData.previews?.length || 0) - 1" @click="pvIdx++">下一封 →</el-button>
           <span class="ok" v-if="!previewData.error_count">✓ 全部校验通过</span>
           <span class="eta" v-if="!previewData.error_count && curInterval !== null && (previewData.previews?.length || 0) > 1">
-            预计用时约 {{ fmtEta((previewData.previews.length - 1) * curInterval) }}（每封间隔 {{ curInterval }} 秒）
+            预计用时约 {{ fmtEta(estimateEta()) }}<template v-if="previewData.hourly_limit">
+（每封间隔 {{ curInterval }} 秒，每小时最多 {{ previewData.hourly_limit }} 封，过去 1 小时已发 {{ previewData.sent_last_hour }} 封）</template><template v-else>（每封间隔 {{ curInterval }} 秒）</template>
           </span>
         </div>
         <div v-if="curPreview" class="pv-card">
@@ -160,7 +161,11 @@
           <span>总数 {{ batch.total }}</span>
           <span class="ok">成功 {{ batch.sent_ok }}</span>
           <span class="err">失败 {{ batch.sent_fail }}</span>
-          <el-tag v-if="batch.status === 'running'" type="warning">发送中…<template v-if="batch.remaining > 0 && batch.send_interval">，约剩 {{ fmtEta(batch.remaining * batch.send_interval) }}</template></el-tag>
+          <el-tag v-if="batch.status === 'running'" type="warning">
+            <template v-if="batch.throttle_note">{{ batch.throttle_note }}</template>
+            <template v-else>发送中…<template v-if="batch.remaining > 0 && batch.send_interval">，约剩 {{ fmtEta(batch.remaining * batch.send_interval) }}</template></template>
+            <template v-if="batch.hourly_limit">（{{ batch.sent_last_hour }}/{{ batch.hourly_limit }} 封·本小时）</template>
+          </el-tag>
           <el-tag v-else-if="batch.status === 'finished'" type="success">已完成</el-tag>
           <el-tag v-else-if="batch.status === 'cancelled'" type="info">已取消</el-tag>
         </div>
@@ -281,9 +286,33 @@ const uploading = ref(false)
 const previewData = ref({})
 const pvIdx = ref(0)
 const token = ref('')
-const batch = ref({ total: 0, sent_ok: 0, sent_fail: 0, status: 'running', latest_error: '', send_interval: null, remaining: 0 })
+const batch = ref({ total: 0, sent_ok: 0, sent_fail: 0, status: 'running', latest_error: '', send_interval: null, remaining: 0,
+                      hourly_limit: 0, sent_last_hour: 0, throttle_note: '' })
 const curInterval = ref(null)
 let pollTimer = null
+
+// 预估总用时：逐封模拟（间隔 + 滚动窗口）
+function estimateEta() {
+  const n = previewData.value.previews?.length || 0
+  const iv = curInterval.value || 20
+  const limit = previewData.value.hourly_limit || 0
+  const used = previewData.value.sent_last_hour || 0
+  if (n <= 1) return 0
+  let t = 0; const sentAt = []           // 本批每封的相对发出时刻
+  const hist = used ? Array.from({ length: used }, (_, i) => -(3600 - (used - i) * iv)) : []   // 过去 1 小时已发：粗略按间隔均匀回推
+  const window = [...hist]
+  for (let k = 0; k < n; k++) {
+    if (k > 0) t += iv
+    if (limit > 0) {
+      // 滚动窗口：剔除已滑出 60 分钟的，再看名额
+      while (window.length && window[0] <= t - 3600) window.shift()
+      if (window.length >= limit) { t = window[0] + 3600; while (window.length && window[0] <= t - 3600) window.shift() }
+      window.push(t)
+    }
+    sentAt.push(t)
+  }
+  return sentAt[n - 1] - sentAt[0]
+}
 
 // 秒数 → 「X 小时 Y 分钟」/「Y 分钟」/「Y 秒」
 function fmtEta(sec) {
@@ -405,7 +434,8 @@ async function makeZip(files) {
 
 async function doSend() {
   const r = await http.post(`/send/${token.value}`)
-  batch.value = { total: 0, sent_ok: 0, sent_fail: 0, status: 'running', latest_error: '', send_interval: curInterval.value, remaining: 0 }
+  batch.value = { total: 0, sent_ok: 0, sent_fail: 0, status: 'running', latest_error: '', send_interval: curInterval.value, remaining: 0,
+                  hourly_limit: previewData.value.hourly_limit || 0, sent_last_hour: previewData.value.sent_last_hour || 0, throttle_note: '' }
   step.value = 2
   pollBatch(r.batch_id)
 }

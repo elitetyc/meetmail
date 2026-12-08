@@ -77,6 +77,14 @@ def _clamp_interval(v) -> int:
         return 20
     return max(1, min(3600, n))
 
+def _clamp_hourly(v) -> int:
+    """每小时上限：0=不限；合法区间 0~3600；非法/空值回落 0（不限）"""
+    try:
+        n = int(float(v))
+    except (TypeError, ValueError):
+        return 0
+    return max(0, min(3600, n))
+
 class SmtpIn(BaseModel):
     name: str
     host: str
@@ -87,6 +95,7 @@ class SmtpIn(BaseModel):
     mode: str = 'ssl'       # ssl / starttls / plain
     no_auth: bool = False   # 本地调试SMTP不登录
     send_interval: int | float | str | None = 20  # 每封邮件间隔秒数（1~3600），防邮箱被封禁；非法值回落 20
+    hourly_limit: int | float | str | None = 0    # 滚动 60 分钟最多发几封；0=不限
 
 @app.get('/api/smtp')
 def smtp_list():
@@ -98,18 +107,20 @@ def smtp_list():
 def smtp_create(item: SmtpIn):
     with db() as conn:
         cur = conn.execute(
-            'INSERT INTO smtp_configs(name,host,port,username,password,sender_name,mode,no_auth,send_interval) VALUES(?,?,?,?,?,?,?,?,?)',
+            'INSERT INTO smtp_configs(name,host,port,username,password,sender_name,mode,no_auth,send_interval,hourly_limit) VALUES(?,?,?,?,?,?,?,?,?,?)',
             (item.name.strip(), item.host.strip(), item.port, item.username.strip(), item.password,
-             item.sender_name.strip(), item.mode, 1 if item.no_auth else 0, _clamp_interval(item.send_interval)))
+             item.sender_name.strip(), item.mode, 1 if item.no_auth else 0, _clamp_interval(item.send_interval),
+             _clamp_hourly(item.hourly_limit)))
         return {'id': cur.lastrowid}
 
 @app.put('/api/smtp/{sid}')
 def smtp_update(sid: int, item: SmtpIn):
     with db() as conn:
         conn.execute(
-            'UPDATE smtp_configs SET name=?,host=?,port=?,username=?,password=?,sender_name=?,mode=?,no_auth=?,send_interval=? WHERE id=?',
+            'UPDATE smtp_configs SET name=?,host=?,port=?,username=?,password=?,sender_name=?,mode=?,no_auth=?,send_interval=?,hourly_limit=? WHERE id=?',
             (item.name.strip(), item.host.strip(), item.port, item.username.strip(), item.password,
-             item.sender_name.strip(), item.mode, 1 if item.no_auth else 0, _clamp_interval(item.send_interval), sid))
+             item.sender_name.strip(), item.mode, 1 if item.no_auth else 0, _clamp_interval(item.send_interval),
+             _clamp_hourly(item.hourly_limit), sid))
     return {'ok': True}
 
 @app.delete('/api/smtp/{sid}')
