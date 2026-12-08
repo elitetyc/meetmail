@@ -76,7 +76,7 @@
           </div>
         </el-form-item>
         <el-form-item label=" ">
-          <div class="ph-tip">内置字段（自动填充，无需写进Excel）：会议号、会议名称。Excel 必须有「收件人邮箱」列；「附件」列写文件名（逗号分隔），发送时自动挂附件</div>
+          <div class="ph-tip">内置字段（自动填充，无需写进Excel）：会议号、会议名称。Excel 必须有「收件人邮箱」列；有「文章ID」列时可自动按文件夹挂 PDF 附件（「附件」列可留空）</div>
         </el-form-item>
         <el-form-item label="预览">
           <div class="mail-preview">
@@ -108,12 +108,20 @@
         <el-form label-width="110px">
           <el-form-item label="数据Excel" required>
             <input ref="excelInput" type="file" accept=".xlsx,.xls" @change="e => excelFile = e.target.files[0]" />
-            <div class="tip">一行=一封邮件；一列=一个字段。必须有「收件人邮箱」列；「附件」列写文件名（中英文逗号分隔）</div>
+            <div class="tip">一行=一封邮件；一列=一个字段。必须有「收件人邮箱」列</div>
           </el-form-item>
           <el-form-item label="附件文件夹">
             <input ref="dirInput" type="file" webkitdirectory @change="onDirPick" />
             <div v-if="dirCount !== null" class="tip ok">已选文件夹：{{ dirName }}（{{ dirCount }} 个文件，将打包上传）</div>
-            <div class="tip">选本地文件夹；若「附件」列有值则会从这里找文件。可跳过</div>
+            <div class="tip">
+              <b>文件夹结构：</b>选中的文件夹里，每个子文件夹以 Excel 的「文章ID」列值命名（如 P2026001/、P2026002/），里面放该文章的文件。
+              <div class="tip-sub">
+                「附件」列<b>留空</b> → 自动发送该文章文件夹内的全部 PDF<br>
+                「附件」列<b>填文件名</b>（逗号分隔，支持 docx/zip 等任意类型）→ 只发指定文件<br>
+                「附件」列填 <b>无</b> 或 <b>-</b> → 这一封不带附件
+              </div>
+              没有「文章ID」列时，按原来的方式全局按文件名查找。可跳过
+            </div>
           </el-form-item>
         </el-form>
         <el-alert type="info" :closable="false"
@@ -133,11 +141,14 @@
           <span>第 {{ pvIdx + 1 }} / {{ previewData.previews?.length || 0 }} 封</span>
           <el-button size="small" :disabled="pvIdx >= (previewData.previews?.length || 0) - 1" @click="pvIdx++">下一封 →</el-button>
           <span class="ok" v-if="!previewData.error_count">✓ 全部校验通过</span>
+          <span class="eta" v-if="!previewData.error_count && curInterval !== null && (previewData.previews?.length || 0) > 1">
+            预计用时约 {{ fmtEta((previewData.previews.length - 1) * curInterval) }}（每封间隔 {{ curInterval }} 秒）
+          </span>
         </div>
         <div v-if="curPreview" class="pv-card">
           <div class="pv-line"><b>收件人：</b>{{ curPreview.to.join(', ') }}</div>
           <div class="pv-line"><b>标题：</b>{{ curPreview.subject }}</div>
-          <div class="pv-line"><b>附件：</b>{{ curPreview.attachments.map(a => a.name).join('、') || '（无）' }}</div>
+          <div class="pv-line"><b>附件：</b>{{ curPreview.attachments.map(a => a.name).join('、') || '（无）' }}<span v-if="curPreview.attach_note" class="attach-note">（{{ curPreview.attach_note }}）</span></div>
           <div class="pv-line" v-if="curPreview.error"><b class="err">错误：</b><span class="err">{{ curPreview.error }}</span></div>
           <div class="pv-body" v-html="curPreview.body_html"></div>
         </div>
@@ -149,7 +160,7 @@
           <span>总数 {{ batch.total }}</span>
           <span class="ok">成功 {{ batch.sent_ok }}</span>
           <span class="err">失败 {{ batch.sent_fail }}</span>
-          <el-tag v-if="batch.status === 'running'" type="warning">发送中…</el-tag>
+          <el-tag v-if="batch.status === 'running'" type="warning">发送中…<template v-if="batch.remaining > 0 && batch.send_interval">，约剩 {{ fmtEta(batch.remaining * batch.send_interval) }}</template></el-tag>
           <el-tag v-else-if="batch.status === 'finished'" type="success">已完成</el-tag>
           <el-tag v-else-if="batch.status === 'cancelled'" type="info">已取消</el-tag>
         </div>
@@ -270,8 +281,18 @@ const uploading = ref(false)
 const previewData = ref({})
 const pvIdx = ref(0)
 const token = ref('')
-const batch = ref({ total: 0, sent_ok: 0, sent_fail: 0, status: 'running', latest_error: '' })
+const batch = ref({ total: 0, sent_ok: 0, sent_fail: 0, status: 'running', latest_error: '', send_interval: null, remaining: 0 })
+const curInterval = ref(null)
 let pollTimer = null
+
+// 秒数 → 「X 小时 Y 分钟」/「Y 分钟」/「Y 秒」
+function fmtEta(sec) {
+  sec = Math.max(0, Math.round(sec || 0))
+  const h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60), s = sec % 60
+  if (h) return `${h} 小时 ${m} 分钟`
+  if (m) return s ? `${m} 分 ${s} 秒` : `${m} 分钟`
+  return `${s} 秒`
+}
 
 // 记录
 const logsDlg = ref(false)
@@ -364,6 +385,7 @@ async function doPreview() {
     }
     const r = await http.post(`/cells/${cur.value.id}/${curStage.value.id}/preview`, fd)
     previewData.value = r
+    curInterval.value = r.send_interval ?? null
     token.value = r.token
     pvIdx.value = 0
     step.value = 1
@@ -383,7 +405,7 @@ async function makeZip(files) {
 
 async function doSend() {
   const r = await http.post(`/send/${token.value}`)
-  batch.value = { total: 0, sent_ok: 0, sent_fail: 0, status: 'running', latest_error: '' }
+  batch.value = { total: 0, sent_ok: 0, sent_fail: 0, status: 'running', latest_error: '', send_interval: curInterval.value, remaining: 0 }
   step.value = 2
   pollBatch(r.batch_id)
 }
@@ -454,6 +476,9 @@ table.matrix { border-collapse: collapse; min-width: 100%; }
 .mail-body { padding: 12px; min-height: 60px; max-height: 160px; overflow: auto; }
 
 .tip { color: #999; font-size: 12px; line-height: 1.5; }
+.tip-sub { margin: 6px 0 4px 1em; padding: 6px 10px; background: #f5f7fa; border-radius: 4px; line-height: 1.9; }
+.attach-note { color: #909399; font-size: 12px; margin-left: 4px; }
+.eta { margin-left: 12px; color: #e6a23c; font-size: 12px; }
 .tip.ok, .ok { color: #67c23a; }
 .err { color: #f56c6c; }
 .pv-nav { display: flex; align-items: center; gap: 10px; margin-bottom: 10px; }

@@ -37,6 +37,7 @@ CREATE TABLE IF NOT EXISTS smtp_configs (
     sender_name TEXT DEFAULT '',            -- 发件人显示名
     mode TEXT DEFAULT 'ssl',                -- ssl / starttls / plain
     no_auth INTEGER DEFAULT 0,              -- 1=不登录（本地调试SMTP）
+    send_interval INTEGER DEFAULT 20,       -- 每封邮件发送间隔（秒），防邮箱被封禁
     created_at TEXT DEFAULT (datetime('now','localtime')),
     updated_at TEXT DEFAULT (datetime('now','localtime'))
 );
@@ -115,5 +116,9 @@ def init_db():
         bcols = {r['name'] for r in conn.execute("PRAGMA table_info(batches)")}
         if 'workdir' not in bcols:
             conn.execute("ALTER TABLE batches ADD COLUMN workdir TEXT DEFAULT ''")
+        # SMTP 表补列：每封发送间隔（存量配置默认 20 秒）
+        scols = {r['name'] for r in conn.execute("PRAGMA table_info(smtp_configs)")}
+        if 'send_interval' not in scols:
+            conn.execute('ALTER TABLE smtp_configs ADD COLUMN send_interval INTEGER DEFAULT 20')
 
 init_db()

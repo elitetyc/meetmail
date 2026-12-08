@@ -18,6 +18,11 @@
         </template>
       </el-table-column>
       <el-table-column prop="sender_name" label="发件人显示名" width="140" />
+      <el-table-column label="发送间隔" width="110">
+        <template #default="{ row }">
+          <el-tag size="small" type="warning">{{ row.send_interval ?? 20 }} 秒/封</el-tag>
+        </template>
+      </el-table-column>
       <el-table-column label="操作" width="230" fixed="right">
         <template #default="{ row }">
           <el-button size="small" @click="openDialog(row)">编辑</el-button>
@@ -44,6 +49,11 @@
         <el-form-item label="账号" required><el-input v-model="form.username" placeholder="发件邮箱地址" /></el-form-item>
         <el-form-item label="密码/授权码" required><el-input v-model="form.password" type="password" show-password /></el-form-item>
         <el-form-item label="发件人显示名"><el-input v-model="form.sender_name" placeholder="如：第六届测试大会会务组" /></el-form-item>
+        <el-form-item label="发送间隔">
+          <el-input-number v-model="form.send_interval" :min="1" :max="3600" :step="5" />
+          <span class="interval-unit">秒/封</span>
+          <div class="interval-tip">两封邮件之间的等待时间。建议 20 秒以上，间隔太短容易被邮箱服务商判为群发而封禁。批量发送时生效，测试邮件不受影响。</div>
+        </el-form-item>
         <el-form-item label="免登录"><el-switch v-model="form.no_auth" active-text="本地调试SMTP不登录" /></el-form-item>
       </el-form>
       <template #footer>
@@ -75,11 +85,11 @@ const testDlg = ref(false)
 const testing = ref(false)
 const testTo = ref('')
 const testId = ref(null)
-const empty = () => ({ id: null, name: '', host: '', port: 465, username: '', password: '', sender_name: '', mode: 'ssl', no_auth: false })
+const empty = () => ({ id: null, name: '', host: '', port: 465, username: '', password: '', sender_name: '', mode: 'ssl', no_auth: false, send_interval: 20 })
 const form = ref(empty())
 
 async function load() { list.value = await http.get('/smtp') }
-function openDialog(row) { form.value = row ? { ...row } : empty(); dlg.value = true }
+function openDialog(row) { form.value = row ? { ...row } : empty(); if (form.value.send_interval == null) form.value.send_interval = 20; dlg.value = true }
 
 async function save() {
   if (form.value.id) await http.put(`/smtp/${form.value.id}`, form.value)
@@ -105,3 +115,8 @@ async function doTest() {
 
 onMounted(load)
 </script>
+
+<style scoped>
+.interval-unit { margin-left: 8px; color: #606266; }
+.interval-tip { margin-top: 6px; font-size: 12px; line-height: 1.6; color: #909399; white-space: normal; }
+</style>

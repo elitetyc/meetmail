@@ -69,6 +69,14 @@ def now_str():
 
 # ---------------- 1. SMTP ----------------
 
+def _clamp_interval(v) -> int:
+    """发送间隔合法区间 1~3600 秒；非法/空值回落默认 20"""
+    try:
+        n = int(float(v))
+    except (TypeError, ValueError):
+        return 20
+    return max(1, min(3600, n))
+
 class SmtpIn(BaseModel):
     name: str
     host: str
@@ -78,6 +86,7 @@ class SmtpIn(BaseModel):
     sender_name: str = ''
     mode: str = 'ssl'       # ssl / starttls / plain
     no_auth: bool = False   # 本地调试SMTP不登录
+    send_interval: int | float | str | None = 20  # 每封邮件间隔秒数（1~3600），防邮箱被封禁；非法值回落 20
 
 @app.get('/api/smtp')
 def smtp_list():
@@ -89,18 +98,18 @@ def smtp_list():
 def smtp_create(item: SmtpIn):
     with db() as conn:
         cur = conn.execute(
-            'INSERT INTO smtp_configs(name,host,port,username,password,sender_name,mode,no_auth) VALUES(?,?,?,?,?,?,?,?)',
+            'INSERT INTO smtp_configs(name,host,port,username,password,sender_name,mode,no_auth,send_interval) VALUES(?,?,?,?,?,?,?,?,?)',
             (item.name.strip(), item.host.strip(), item.port, item.username.strip(), item.password,
-             item.sender_name.strip(), item.mode, 1 if item.no_auth else 0))
+             item.sender_name.strip(), item.mode, 1 if item.no_auth else 0, _clamp_interval(item.send_interval)))
         return {'id': cur.lastrowid}
 
 @app.put('/api/smtp/{sid}')
 def smtp_update(sid: int, item: SmtpIn):
     with db() as conn:
         conn.execute(
-            'UPDATE smtp_configs SET name=?,host=?,port=?,username=?,password=?,sender_name=?,mode=?,no_auth=? WHERE id=?',
+            'UPDATE smtp_configs SET name=?,host=?,port=?,username=?,password=?,sender_name=?,mode=?,no_auth=?,send_interval=? WHERE id=?',
             (item.name.strip(), item.host.strip(), item.port, item.username.strip(), item.password,
-             item.sender_name.strip(), item.mode, 1 if item.no_auth else 0, sid))
+             item.sender_name.strip(), item.mode, 1 if item.no_auth else 0, _clamp_interval(item.send_interval), sid))
     return {'ok': True}
 
 @app.delete('/api/smtp/{sid}')

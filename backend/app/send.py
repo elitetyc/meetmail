@@ -16,6 +16,72 @@ from .main import (app, DATA_DIR, UPLOADS_DIR, PLACEHOLDER_RE, ATTACH_FIELD,
                    extract_placeholders, render_template, read_excel_rows,
                    split_filenames, now_str, _from_header, _send_via_smtp)
 
+# ---------------- 4. 附件文件夹按文章ID分目录 ----------------
+# Excel 中「文章ID」列的候选列名（取第一个存在的）；该列值 = 附件文件夹里的子文件夹名
+ARTICLE_ID_KEYS = ['文章ID', '文章id', '稿号', '论文ID', '论文id', 'ID', 'id']
+# 「附件」列：空=发该文件夹下全部PDF；填了=只发指定文件；填 无/- = 不发附件
+NO_ATTACH_MARKS = {'无', '-', '—', '不附', 'none', 'NONE'}
+PDF_EXTS = ('.pdf',)
+
+def _find_article_key(headers: list) -> str:
+    for k in ARTICLE_ID_KEYS:
+        if k in headers:
+            return k
+    return ''
+
+def _is_no_attach(cell: str) -> bool:
+    return (cell or '').strip() in NO_ATTACH_MARKS
+
+def _scan_article_dir(dir_path: str) -> dict:
+    # 扫描一个文章文件夹（含子目录），返回 {文件名: 路径, 相对路径: 路径}
+    index = {}
+    if not dir_path or not os.path.isdir(dir_path):
+        return index
+    for root, _, files in os.walk(dir_path):
+        for f in files:
+            if f.startswith('.') or f.startswith('__MACOSX'):
+                continue
+            p = os.path.join(root, f)
+            index.setdefault(f, p)
+            rel = os.path.relpath(p, dir_path).replace('\\', '/')
+            index.setdefault(rel, p)
+    return index
+
+def resolve_attachments(attach_files: dict, article_dirs: dict, article_id: str,
+                        attach_cell: str) -> tuple:
+    # 附件解析规则（返回 [附件], [缺失/错误], 说明文案）
+    #  ① 「附件」列填了具体文件名 → 在文章文件夹里精确找（任意类型），找不到记缺失
+    #  ② 「附件」列为空           → 发文章文件夹下全部 PDF；没有 PDF 则记错误
+    #  ③ 「附件」列填 无/-       → 不发附件
+    #  文章ID列为空且附件列也为空 → 不发附件（纯正文流程）
+    note = ''
+    if _is_no_attach(attach_cell):
+        return [], [], ''
+    art_dir = article_dirs.get((article_id or '').strip(), '') if article_id else ''
+    names = split_filenames(attach_cell)
+    if names:
+        idx = _scan_article_dir(art_dir) if art_dir else {}
+        found, miss = [], []
+        for a in names:
+            p = idx.get(a) or attach_files.get(a)
+            if p and os.path.exists(p):
+                found.append({'name': a, 'path': p, 'size': os.path.getsize(p)})
+            else:
+                miss.append(a)
+        if miss:
+            hint = f'（在文件夹 {article_id} 中未找到）' if art_dir else f'（附件文件夹里没有名为 {article_id} 的子文件夹）'
+            miss = [f'{m}{hint}' for m in miss]
+        return found, miss, ''
+    # 附件列为空 → 全部 PDF
+    if not art_dir:
+        return [], [], ''
+    idx = _scan_article_dir(art_dir)
+    pdfs = sorted({p for n, p in idx.items() if n.lower().endswith(PDF_EXTS)})
+    if not pdfs:
+        return [], [f'文件夹 {article_id} 内没有 PDF，且「附件」列为空'], ''
+    note = f'自动附带 {len(pdfs)} 个 PDF'
+    return [{'name': os.path.basename(p), 'path': p, 'size': os.path.getsize(p)} for p in pdfs], [], note
+
 # ---------------- 4. 模板 ----------------
 
 class TemplateIn(BaseModel):
@@ -56,12 +122,20 @@ def sample_excel(meeting_id: int, stage_id: int):
             raise HTTPException(400, '请先保存模板，再下载示例Excel')
         ph = extract_placeholders(r['subject']) | extract_placeholders(r['body_html'])
     builtin = {'会议号', '会议名称'}          # 自动取会议配置
-    custom = sorted(p for p in ph if p not in builtin and p not in ('收件人邮箱', '收件人'))
-    headers = custom + ['收件人邮箱', ATTACH_FIELD]   # 收件人邮箱必填，附件内置
+    custom = sorted(p for p in ph if p not in builtin and p not in ('收件人邮箱', '收件人') and p not in ARTICLE_ID_KEYS)
+    headers = custom + ['文章ID', '收件人邮箱', ATTACH_FIELD]   # 文章ID=附件子文件夹名；收件人邮箱必填；附件可空
     from openpyxl import Workbook
     wb = Workbook(); ws = wb.active
     ws.append(headers)
-    ws.append([f'{h}示例' for h in custom] + ['someone@example.com', 'a.pdf,b.pdf'])
+    ws.append([f'{h}示例' for h in custom] + ['P2026001', 'someone@example.com', ''])
+    # 列说明写在表头批注里，不污染数据
+    from openpyxl.comments import Comment
+    ws.cell(row=1, column=headers.index(ATTACH_FIELD) + 1).comment = Comment(
+        '留空 = 自动发送「文章ID」同名文件夹内的全部 PDF\n'
+        '填文件名(逗号分隔) = 只发指定文件(任意类型)\n'
+        '填 无 或 - = 不发附件', '易会邮')
+    ws.cell(row=1, column=headers.index('文章ID') + 1).comment = Comment(
+        '附件文件夹里以该值命名的子文件夹 = 这一行的附件目录', '易会邮')
     buf = io.BytesIO(); wb.save(buf); buf.seek(0)
     from urllib.parse import quote
     fname = quote(f'数据模板-{meeting_id}-{stage_id}.xlsx')
@@ -114,10 +188,12 @@ async def send_preview(meeting_id: int, stage_id: int, excel: UploadFile = File(
         if not tpl:
             raise HTTPException(400, '该交叉点还没有配置模板，请先设置模板')
         tpl = dict(tpl)
-        meet = conn.execute('SELECT meeting_no,name FROM meetings WHERE id=?', (meeting_id,)).fetchone()
+        meet = conn.execute('SELECT meeting_no,name,smtp_config_id FROM meetings WHERE id=?', (meeting_id,)).fetchone()
         if not meet:
             raise HTTPException(404, '会议不存在')
         meet = dict(meet)
+        si = conn.execute('SELECT send_interval FROM smtp_configs WHERE id=?', (meet['smtp_config_id'],)).fetchone()
+        si_interval = (si['send_interval'] if si and si['send_interval'] else None) or int(SEND_INTERVAL_DEFAULT)
 
     # 基础字段：会议号/会议名称 始终可用
     base_fields = {'会议号': meet['meeting_no'], '会议名称': meet['name']}
@@ -131,6 +207,8 @@ async def send_preview(meeting_id: int, stage_id: int, excel: UploadFile = File(
 
     # 附件文件夹
     attach_files = {}
+    article_dirs = {}
+    article_key = _find_article_key(headers)
     workdir = None
     if attach_dir is not None:
         zip_content = await attach_dir.read()
@@ -152,6 +230,16 @@ async def send_preview(meeting_id: int, stage_id: int, excel: UploadFile = File(
                     attach_files[f] = p                      # 纯文件名索引
                     rel = os.path.relpath(p, workdir)
                     attach_files.setdefault(rel, p)          # 相对路径索引
+            # 一级子目录 = 文章ID 文件夹（zip 外层若包了一层同名目录则剥掉）
+            entries = os.listdir(workdir)
+            top = [d for d in entries if os.path.isdir(os.path.join(workdir, d))]
+            base = workdir
+            if len(top) == 1 and not any(os.path.isfile(os.path.join(workdir, f)) for f in entries):
+                base = os.path.join(workdir, top[0])
+            for d in os.listdir(base):
+                dp = os.path.join(base, d)
+                if os.path.isdir(dp) and not d.startswith('__MACOSX') and not d.startswith('.'):
+                    article_dirs[d.strip()] = dp
 
     errors, previews = [], []
     for idx, row in enumerate(rows, start=2):   # excel 第2行起是数据
@@ -173,18 +261,14 @@ async def send_preview(meeting_id: int, stage_id: int, excel: UploadFile = File(
             for t in to_list:
                 if '@' not in t or '.' not in t:
                     row_err.append(f'收件人邮箱格式异常: {t}')
-        # 附件匹配
-        att_names = split_filenames(fields.get(ATTACH_FIELD, ''))
-        att_paths, att_miss = [], []
-        for a in att_names:
-            p = attach_files.get(a)
-            if p and os.path.exists(p):
-                att_paths.append({'name': a, 'path': p,
-                                  'size': os.path.getsize(p)})
-            else:
-                att_miss.append(a)
+        # 附件匹配（按文章ID文件夹）
+        article_id = fields.get(article_key, '') if article_key else ''
+        if article_key and not article_id and not _is_no_attach(fields.get(ATTACH_FIELD, '')) and attach_dir is not None:
+            row_err.append(f'字段 {article_key} 为空（无法定位附件文件夹）')
+        att_paths, att_miss, att_note = resolve_attachments(
+            attach_files, article_dirs, article_id, fields.get(ATTACH_FIELD, ''))
         if att_miss:
-            row_err.append(f'附件文件夹缺少文件: {"、".join(att_miss)}')
+            row_err.append(f'附件: {"、".join(att_miss)}')
         err = '; '.join(row_err)
         if err:
             errors.append({'row': idx, 'error': err})
@@ -193,7 +277,7 @@ async def send_preview(meeting_id: int, stage_id: int, excel: UploadFile = File(
         previews.append({
             'row': idx, 'to': to_list, 'fields': fields,
             'subject': r_subj, 'body_html': r_body,
-            'attachments': att_paths, 'error': err,
+            'attachments': att_paths, 'attach_note': att_note, 'error': err,
         })
 
     token = uuid.uuid4().hex
@@ -204,6 +288,8 @@ async def send_preview(meeting_id: int, stage_id: int, excel: UploadFile = File(
                        'workdir': workdir or ''}
     return {'token': token, 'total': len(rows), 'errors': errors,
             'error_count': len(errors), 'has_attachments': bool(attach_files),
+            'article_dirs': sorted(article_dirs.keys()),
+            'send_interval': si_interval,
             'previews': previews}
 
 @app.post('/api/send/{token}')
@@ -235,7 +321,7 @@ def start_sender(batch_id: int):
     t = threading.Thread(target=_sender_worker, args=(batch_id,), daemon=True)
     t.start()
 
-SEND_INTERVAL = 2.0   # 每封间隔秒数（防限流）
+SEND_INTERVAL_DEFAULT = 20.0   # 兜底间隔（SMTP 配置未设时）
 
 def _sender_worker(batch_id: int):
     with db() as conn:
@@ -253,6 +339,12 @@ def _sender_worker(batch_id: int):
             conn.execute("UPDATE batches SET status='finished', finished_at=? WHERE id=?", (now_str(), batch_id))
             conn.execute("UPDATE send_logs SET status='fail', error='SMTP配置不存在' WHERE batch_id=? AND status='pending'", (batch_id,))
         return
+    try:
+        send_interval = float(cfg.get('send_interval') or SEND_INTERVAL_DEFAULT)
+    except (TypeError, ValueError):
+        send_interval = SEND_INTERVAL_DEFAULT
+    send_interval = max(1.0, min(3600.0, send_interval))
+    next_send_at = 0.0   # 首封立即发；之后按间隔
     server = None
     try:
         server = _smtp_connect_imported(cfg)
@@ -288,7 +380,9 @@ def _sender_worker(batch_id: int):
                         conn.execute("UPDATE send_logs SET status='fail', error=?, sent_at=? WHERE id=?",
                                      (f'SMTP连接失败: {e}', now_str(), log['id']))
                         conn.execute("UPDATE batches SET sent_fail=sent_fail+1 WHERE id=?", (batch_id,))
-                    time.sleep(SEND_INTERVAL)
+                    next_send_at = time.time() + send_interval
+                    if not _wait_interval(next_send_at, batch_id):
+                        return
                     continue
             ok, err = _send_one(cfg, server, log['recipient'], log['rendered_subject'],
                                 log['rendered_body'], atts)
@@ -299,7 +393,9 @@ def _sender_worker(batch_id: int):
                     conn.execute("UPDATE batches SET sent_ok=sent_ok+1 WHERE id=?", (batch_id,))
                 else:
                     conn.execute("UPDATE batches SET sent_fail=sent_fail+1 WHERE id=?", (batch_id,))
-            time.sleep(SEND_INTERVAL)
+            next_send_at = time.time() + send_interval
+            if not _wait_interval(next_send_at, batch_id):
+                return
     finally:
         try:
             if server:
@@ -308,6 +404,18 @@ def _sender_worker(batch_id: int):
             pass
         with db() as conn:
             conn.execute("UPDATE batches SET status='finished', finished_at=? WHERE id=?", (now_str(), batch_id))
+
+def _wait_interval(next_ts: float, batch_id: int) -> bool:
+    # 等到 next_ts 再发下一封；每秒醒一次查批次是否被取消（取消立即返回 False）
+    while True:
+        with db() as conn:
+            st = conn.execute('SELECT status FROM batches WHERE id=?', (batch_id,)).fetchone()
+        if not st or st['status'] == 'cancelled':
+            return False
+        remain = next_ts - time.time()
+        if remain <= 0:
+            return True
+        time.sleep(min(1.0, remain))
 
 def _smtp_connect_imported(cfg):
     from .main import _smtp_connect
@@ -358,6 +466,10 @@ def batch_progress(batch_id: int):
                          (batch_id,)).fetchone()
         if r and r['error']:
             b['latest_error'] = r['error']
+        # 前端据此估算剩余时长（每封间隔 × 剩余封数）
+        si = conn.execute('SELECT send_interval FROM smtp_configs WHERE id=?', (b.get('smtp_config_id'),)).fetchone()
+        b['send_interval'] = (si['send_interval'] if si and si['send_interval'] else None) or int(SEND_INTERVAL_DEFAULT)
+        b['remaining'] = max(0, (b.get('total') or 0) - (b.get('sent_ok') or 0) - (b.get('sent_fail') or 0))
         return b
 
 @app.get('/api/cells/{meeting_id}/{stage_id}/logs')
