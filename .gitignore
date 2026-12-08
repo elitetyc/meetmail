@@ -17,5 +17,6 @@ tmp/
 .DS_Store
 Thumbs.db
 
-# 前端构建产物（后端 webdist 由 frontend build 生成，需要时再提交）
+# 前端构建产物（dist 由 vite build 生成；backend/webdist 是它的拷贝，需要时再提交）
 backend/webdist/
+frontend/dist/
