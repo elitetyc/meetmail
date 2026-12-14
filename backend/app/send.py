@@ -50,37 +50,38 @@ def _scan_article_dir(dir_path: str) -> dict:
 def resolve_attachments(attach_files: dict, article_dirs: dict, article_id: str,
                         attach_cell: str) -> tuple:
     # 附件解析规则（返回 [附件], [缺失/错误], 说明文案）
-    #  ① 「附件」列填了具体文件名 → 在文章文件夹里精确找（任意类型），找不到记缺失
-    #  ② 「附件」列为空           → 发文章文件夹下全部 PDF；没有 PDF 则记错误
-    #  ③ 「附件」列填 无/-       → 不发附件
-    #  文章ID列为空且附件列也为空 → 不发附件（纯正文流程）
-    note = ''
+    #  ① 「附件」列填 无/-        → 不发附件（显式关闭，优先级最高）
+    #  ② 文章ID 有同名子文件夹   → 自动附带该文件夹内全部 PDF（与 ③ 叠加）
+    #  ③ 「附件」列填了具体文件名 → 先在文章子文件夹里找，找不到再到上传根目录找（任意类型）；
+    #                               两处都没有才记缺失
+    #  ④ 附件列为空且没有可附带的 PDF / 文章ID为空 → 不发附件，不报错
     if _is_no_attach(attach_cell):
         return [], [], ''
+    found, miss = [], []
     art_dir = article_dirs.get((article_id or '').strip(), '') if article_id else ''
+    # ② 文章文件夹内全部 PDF
+    n_auto = 0
+    if art_dir:
+        idx = _scan_article_dir(art_dir)
+        pdfs = sorted({p for n, p in idx.items() if n.lower().endswith(PDF_EXTS)})
+        n_auto = len(pdfs)
+        found.extend({'name': os.path.basename(p), 'path': p, 'size': os.path.getsize(p)} for p in pdfs)
+    # ③ 附件列指定的文件：文章文件夹优先，其次上传根目录
     names = split_filenames(attach_cell)
     if names:
-        idx = _scan_article_dir(art_dir) if art_dir else {}
-        found, miss = [], []
+        art_idx = _scan_article_dir(art_dir) if art_dir else {}
+        seen = {a['path'] for a in found}
         for a in names:
-            p = idx.get(a) or attach_files.get(a)
+            p = art_idx.get(a) or attach_files.get(a)
             if p and os.path.exists(p):
-                found.append({'name': a, 'path': p, 'size': os.path.getsize(p)})
+                if p not in seen:
+                    found.append({'name': a, 'path': p, 'size': os.path.getsize(p)})
+                    seen.add(p)
             else:
-                miss.append(a)
-        if miss:
-            hint = f'（在文件夹 {article_id} 中未找到）' if art_dir else f'（附件文件夹里没有名为 {article_id} 的子文件夹）'
-            miss = [f'{m}{hint}' for m in miss]
-        return found, miss, ''
-    # 附件列为空 → 全部 PDF
-    if not art_dir:
-        return [], [], ''
-    idx = _scan_article_dir(art_dir)
-    pdfs = sorted({p for n, p in idx.items() if n.lower().endswith(PDF_EXTS)})
-    if not pdfs:
-        return [], [f'文件夹 {article_id} 内没有 PDF，且「附件」列为空'], ''
-    note = f'自动附带 {len(pdfs)} 个 PDF'
-    return [{'name': os.path.basename(p), 'path': p, 'size': os.path.getsize(p)} for p in pdfs], [], note
+                hint = f'（在文件夹 {article_id} 和附件根目录中均未找到）' if art_dir else '（附件根目录中未找到）'
+                miss.append(f'{a}{hint}')
+    note = f'自动附带文件夹内 {n_auto} 个 PDF' if n_auto else ''
+    return found, miss, note
 
 # ---------------- 4. 模板 ----------------
 
@@ -132,7 +133,7 @@ def sample_excel(meeting_id: int, stage_id: int):
     from openpyxl.comments import Comment
     ws.cell(row=1, column=headers.index(ATTACH_FIELD) + 1).comment = Comment(
         '留空 = 自动发送「文章ID」同名文件夹内的全部 PDF\n'
-        '填文件名(逗号分隔) = 只发指定文件(任意类型)\n'
+        '填文件名(逗号分隔) = 文件夹内全部 PDF + 指定文件(先在文章文件夹找，再到附件根目录找，任意类型)\n'
         '填 无 或 - = 不发附件', '易会邮')
     ws.cell(row=1, column=headers.index('文章ID') + 1).comment = Comment(
         '附件文件夹里以该值命名的子文件夹 = 这一行的附件目录', '易会邮')
@@ -227,19 +228,19 @@ async def send_preview(meeting_id: int, stage_id: int, excel: UploadFile = File(
                         zf.extract(info, workdir)
             except zipfile.BadZipFile:
                 raise HTTPException(400, '附件不是有效的 zip 文件（请上传压缩后的文件夹）')
-            # 收集全部文件（含子目录），文件名冲突时以后者覆盖，key=相对路径与纯文件名双索引
-            for root, _, files in os.walk(workdir):
-                for f in files:
-                    p = os.path.join(root, f)
-                    attach_files[f] = p                      # 纯文件名索引
-                    rel = os.path.relpath(p, workdir)
-                    attach_files.setdefault(rel, p)          # 相对路径索引
-            # 一级子目录 = 文章ID 文件夹（zip 外层若包了一层同名目录则剥掉）
+            # 文件索引：
+            #   attach_files  = 只含上传根目录下直接放置的文件（Excel「附件」列按文件名到这里找；
+            #                   不索引子文件夹内的文件，避免 A 文章写到 B 文章子文件夹里的同名文件）
+            #   article_dirs  = 一级子目录 = 文章ID 文件夹（zip 外层若包了一层同名目录则剥掉）
             entries = os.listdir(workdir)
             top = [d for d in entries if os.path.isdir(os.path.join(workdir, d))]
             base = workdir
             if len(top) == 1 and not any(os.path.isfile(os.path.join(workdir, f)) for f in entries):
                 base = os.path.join(workdir, top[0])
+            for f in os.listdir(base):
+                fp = os.path.join(base, f)
+                if os.path.isfile(fp) and not f.startswith('.') and not f.startswith('__MACOSX'):
+                    attach_files[f] = fp
             for d in os.listdir(base):
                 dp = os.path.join(base, d)
                 if os.path.isdir(dp) and not d.startswith('__MACOSX') and not d.startswith('.'):
@@ -265,10 +266,8 @@ async def send_preview(meeting_id: int, stage_id: int, excel: UploadFile = File(
             for t in to_list:
                 if '@' not in t or '.' not in t:
                     row_err.append(f'收件人邮箱格式异常: {t}')
-        # 附件匹配（按文章ID文件夹）
+        # 附件匹配（按文章ID文件夹 + 根目录散文件；文章ID为空/附件列为空均不报错）
         article_id = fields.get(article_key, '') if article_key else ''
-        if article_key and not article_id and not _is_no_attach(fields.get(ATTACH_FIELD, '')) and attach_dir is not None:
-            row_err.append(f'字段 {article_key} 为空（无法定位附件文件夹）')
         att_paths, att_miss, att_note = resolve_attachments(
             attach_files, article_dirs, article_id, fields.get(ATTACH_FIELD, ''))
         if att_miss:
